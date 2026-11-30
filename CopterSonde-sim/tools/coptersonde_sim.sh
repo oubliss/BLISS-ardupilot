@@ -1,7 +1,9 @@
 #!/bin/bash
 # Start the whole CopterSonde simulator from one terminal: Gazebo (Norman world, launch deck and Skycharge
-# pad), CopterSonde SITL, the Skycharge digital twin and the RTK base station twin. Ctrl-C (or closing the
-# Gazebo window) stops all of it, and only what this script started.
+# pad), CopterSonde SITL, the Skycharge digital twin and the RTK base station twin. Ctrl-C, closing the
+# terminal or the Gazebo window, or killing this script stops all of it, and only what this script started:
+# a watchdog finishes the job if the script itself is killed, and the next run of the same instance clears
+# whatever an earlier one left behind.
 #
 # First it puts ardupilot_gazebo on the CopterSonde branch (main-CopterSonde) and rebuilds its plugins
 # when the sources changed. That checkout is shared with RFSonde, so it asks before switching branch and
@@ -20,14 +22,16 @@
 #   --battery-soc S      start the pack at state of charge S (0..1)
 #   --battery-ah A       pack capacity in Ah (1 makes charging tests short)
 #   --start-hour H, --cycle-hours H, --truth-log FILE, --speed N   see coptersonde_gazebo.sh
+#   --stop               stop instance N (with -I) from another terminal, then exit
 #   -h, --help           this text
 #
 # Paths come from where this ArduPilot checkout is, so it runs on any computer: ardupilot_gazebo must be
 # cloned next to it, in the same folder (or set ARDUPILOT_GAZEBO). Gazebo, cmake, iproute2 (ss) and
 # ArduPilot's Python tools are needed, as for any ArduPilot SITL with Gazebo.
 #
-# Logs go to ~/.cache/coptersonde/run/I<N>/ (gazebo.log, sitl.log, skycharge.log, rtk-base.log). This
-# terminal shows SITL, the twins' events and Gazebo's errors.
+# Logs go to ~/.cache/coptersonde/run/I<N>/ (gazebo.log, sitl.log, skycharge.log, rtk-base.log, and
+# watchdog.log when the watchdog had to stop a run). This terminal shows SITL, the twins' events and
+# Gazebo's errors.
 
 TOOLS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SIM="$(dirname "$TOOLS")"
@@ -46,7 +50,72 @@ usage() {
   exit "${1:-0}"
 }
 
+# ---- runs --------------------------------------------------------------------------------------------
+# Every process a run starts inherits COPTERSONDE_SIM_RUN=I<instance>:<launcher PID>:<its start time> and
+# COPTERSONDE_SIM_PART=<gazebo|sitl|...>. Stopping goes by that tag, never by a name or a port, so it
+# leaves other simulators (RFSonde, another instance) alone.
+
+proc_start() {
+  # the start time of process $1, if it is alive and not a zombie
+  local stat
+  stat="$(cat "/proc/$1/stat" 2> /dev/null)" || return 1
+  stat="${stat##*) }"
+  set -- $stat
+  [ "$1" != Z ] && echo "${20}"
+}
+
+launcher_alive() {
+  # is the launcher of run $1 still running?
+  local pid start
+  IFS=: read -r _ pid start <<< "$1"
+  [ "$(proc_start "$pid")" = "$start" ]
+}
+
+run_pids() {
+  # the processes of run $1 (only those of part $2, if given)
+  local files
+  files="$(env -u COPTERSONDE_SIM_RUN grep -lzxF "COPTERSONDE_SIM_RUN=$1" /proc/[0-9]*/environ 2> /dev/null)"
+  [ -n "$files" ] && [ -n "$2" ] && files="$(grep -lzxF "COPTERSONDE_SIM_PART=$2" $files 2> /dev/null)"
+  [ -n "$files" ] && echo $(echo "$files" | cut -d/ -f3)
+}
+
+instance_runs() {
+  # the runs of instance $1 that have processes left
+  env -u COPTERSONDE_SIM_RUN grep -hzoE "^COPTERSONDE_SIM_RUN=I$1:[0-9]+:[0-9]+$" /proc/[0-9]*/environ 2> /dev/null |
+    tr '\0' '\n' | sort -u | cut -d= -f2
+}
+
+stop_run() {
+  # stop every process of run $1. SITL goes first (up to 1 s): once Gazebo is gone it waits for it forever
+  # and ignores SIGTERM. Whatever is left 2 s after the rest got SIGTERM gets SIGKILL, at once if $hurry is
+  # set (a second Ctrl-C).
+  local run="$1" pids n
+  pids="$(run_pids "$run" sitl)"
+  if [ -n "$pids" ]; then
+    kill -TERM $pids 2> /dev/null
+    for n in $(seq 10); do
+      [ -n "$hurry" ] || [ -z "$(run_pids "$run" sitl)" ] && break
+      sleep 0.1
+    done
+  fi
+  pids="$(run_pids "$run")"
+  [ -n "$pids" ] && kill -TERM $pids 2> /dev/null
+  for n in $(seq 20); do
+    [ -n "$hurry" ] || [ -z "$(run_pids "$run")" ] && break
+    sleep 0.1
+  done
+  for n in $(seq 30); do
+    pids="$(run_pids "$run")"
+    [ -z "$pids" ] && return 0
+    kill -KILL $pids 2> /dev/null
+    sleep 0.1
+  done
+  echo "coptersonde_sim: PID $pids would not stop" >&2
+  return 1
+}
+
 instance=0
+stop=0
 mavproxy=0
 mavproxy_args=""
 headless=0
@@ -70,6 +139,7 @@ while [ $# -gt 0 ]; do
     --battery-soc) export CS_BATTERY_SOC="$2"; shift ;;
     --battery-ah) export CS_BATTERY_AH="$2"; shift ;;
     --start-hour | --cycle-hours | --truth-log | --speed) gz_args+=("$1" "$2"); shift ;;
+    --stop) stop=1 ;;
     -h | --help) usage ;;
     --) shift; sitl_args+=("$@"); break ;;
     *) echo "coptersonde_sim: unknown option $1" >&2; usage 1 >&2 ;;
@@ -77,6 +147,31 @@ while [ $# -gt 0 ]; do
   shift
 done
 [[ $instance =~ ^[0-9]+$ ]] || die "the instance must be a number, not '$instance'"
+
+# ---- --stop, and what an earlier run of this instance left behind --------------------------------------
+unset COPTERSONDE_SIM_PART
+runs="$(instance_runs "$instance")"
+for r in $runs; do
+  pid="$(cut -d: -f2 <<< "$r")"
+  if launcher_alive "$r"; then
+    [ "$stop" = 1 ] ||
+      die "instance $instance is already running (launcher PID $pid). Stop it with Ctrl-C there or with" \
+        "$0 --stop -I $instance, or use -I with another number"
+    echo "coptersonde_sim: stopping instance $instance (launcher PID $pid) ..."
+    kill -TERM "$pid" 2> /dev/null
+    for n in $(seq 50); do
+      launcher_alive "$r" || break
+      sleep 0.1
+    done
+  else
+    echo "coptersonde_sim: stopping what an earlier run of instance $instance left (PID $(run_pids "$r")) ..."
+  fi
+  stop_run "$r" || die "could not stop instance $instance"
+done
+if [ "$stop" = 1 ]; then
+  echo "coptersonde_sim: instance $instance $([ -n "$runs" ] && echo "is stopped" || echo "is not running")"
+  exit 0
+fi
 
 # ardupilot_gazebo: next to this checkout, under that name or any other
 if [ -n "$ARDUPILOT_GAZEBO" ]; then
@@ -191,9 +286,17 @@ fi
 # ---- is this instance free? ------------------------------------------------------------------------
 tcp_busy() { ss -Hltn "sport = :$1" 2> /dev/null | grep -q .; }
 udp_busy() { ss -Hlun "sport = :$1" 2> /dev/null | grep -q .; }
+holder() {
+  # " (name, PID n)" of what holds port $2 (-t TCP, -u UDP), if it is ours to see
+  ss -Hlnp "$1" "sport = :$2" 2> /dev/null | grep -o '"[^"]*",pid=[0-9]*' | head -1 |
+    sed 's/"\(.*\)",pid=\(.*\)/ (\1, PID \2)/'
+}
 
-tcp_busy "$mavlink_port" && die "TCP $mavlink_port is in use: SITL instance $instance is already running. Use -I with another number"
-udp_busy "$json_port" && die "UDP $json_port is in use: a Gazebo vehicle for instance $instance is already running. Use -I with another number"
+# a run of this script would have been stopped above, so these are something else's
+tcp_busy "$mavlink_port" && die "TCP $mavlink_port is in use$(holder -t "$mavlink_port"): a SITL that this" \
+  "script did not start. Stop it or use -I with another number"
+udp_busy "$json_port" && die "UDP $json_port is in use$(holder -u "$json_port"): a Gazebo vehicle for instance" \
+  "$instance that this script did not start. Stop it or use -I with another number"
 if [ "$twin" = 1 ]; then
   for p in "$ssh_port" "$http_port"; do
     tcp_busy "$p" && die "TCP $p is in use (another Skycharge twin?); pass --no-skycharge or use another -I"
@@ -209,43 +312,46 @@ if [ "$instance" = 0 ] && pgrep -x arducopter > /dev/null && ! python3 -c 'impor
 fi
 
 # ---- start -----------------------------------------------------------------------------------------
-pgids=()
+start_time="$(proc_start $$)"
+run="I$instance:$$:$start_time"
+pids=()
 names=()
-viewer=""
+stopping=""
+hurry=""
+
+# The watchdog stops the run if this script dies without doing it (kill -9, a closed terminal that kills
+# its whole process group). It runs in its own session, off the terminal and without the run's tag.
+export -f proc_start run_pids stop_run
+env -u COPTERSONDE_SIM_RUN setsid bash -c '
+  while [ "$(proc_start "$1")" = "$2" ]; do sleep 0.5; done
+  left="$(run_pids "$3")"
+  [ -z "$left" ] && exit 0
+  echo "$(date +%T) the launcher (PID $1) is gone; stopping PID $left"
+  stop_run "$3"
+' coptersonde-watchdog "$$" "$start_time" "$run" > "$RUN/watchdog.log" 2>&1 < /dev/null &
+export COPTERSONDE_SIM_RUN="$run"
 
 stop_all() {
-  trap - INT TERM HUP EXIT
-  [ -n "$viewer" ] && kill -- "-$viewer" 2> /dev/null
-  [ ${#pgids[@]} -gt 0 ] || return
+  # from every way out; a further Ctrl-C (or TERM, HUP) only cuts the wait before SIGKILL short
+  trap 'hurry=1' INT TERM HUP
+  trap - EXIT
+  [ -n "$stopping" ] && return
+  stopping=1
+  [ -n "$(run_pids "$run")" ] || return 0
   echo
   echo "coptersonde_sim: stopping ${names[*]} ..."
-  local g n
-  for g in "${pgids[@]}"; do
-    kill -TERM -- "-$g" 2> /dev/null
-  done
-  for n in $(seq 50); do
-    for g in "${pgids[@]}"; do
-      kill -0 -- "-$g" 2> /dev/null && break
-      g=""
-    done
-    [ -z "$g" ] && break
-    sleep 0.1
-  done
-  for g in "${pgids[@]}"; do
-    kill -KILL -- "-$g" 2> /dev/null
-  done
-  wait 2> /dev/null
+  stop_run "$run"
 }
 trap 'stop_all; exit 130' INT TERM HUP
 trap stop_all EXIT
 
 start() {
-  # start "name" log command...: in its own session, so it gets no Ctrl-C and stops as one group
+  # start "name" log command...: in its own session, so that it gets no Ctrl-C
   local name="$1" log="$2"
   shift 2
   : > "$log"
-  setsid "$@" > "$log" 2>&1 < /dev/null &
-  pgids+=($!)
+  COPTERSONDE_SIM_PART="$name" setsid "$@" > "$log" 2>&1 < /dev/null &
+  pids+=($!)
   names+=("$name")
 }
 
@@ -305,8 +411,7 @@ show_logs() {
 [ "$twin" = 1 ] || twin=""
 [ "$rtk" = 1 ] || rtk=""
 export -f show_logs
-RUN="$RUN" twin="$twin" rtk="$rtk" setsid bash -c show_logs < /dev/null &
-viewer=$!
+RUN="$RUN" twin="$twin" rtk="$rtk" COPTERSONDE_SIM_PART=viewer setsid bash -c show_logs < /dev/null &
 
 gcs="LAAIRS \"WSL SITL\" (tcp 127.0.0.1:5760); SITL waits for it, then tcp $((mavlink_port + 2)) is free for MAVProxy"
 [ "$instance" != 0 ] && gcs="a ground station on tcp 127.0.0.1:$mavlink_port (SITL waits for it)"
@@ -326,17 +431,16 @@ if [ -n "$rtk" ]; then
     "$([ "$rtk_port" = 3101 ] && echo '"Digital twin (simulator)", then Survey-In' || echo "port $rtk_port")"
 fi
 echo "  logs       $RUN"
-echo "Ctrl-C stops everything this script started."
+echo "Ctrl-C stops everything this script started (or, from another terminal: $0 --stop -I $instance)."
 echo
 
 if [ "$mavproxy" = 1 ]; then
   # wait for SITL to build and listen, then hand this terminal to MAVProxy
   until tcp_busy "$mavlink_port"; do
-    kill -0 "${pgids[1]}" 2> /dev/null || die "SITL stopped before it was ready, see $RUN/sitl.log"
+    kill -0 "${pids[1]}" 2> /dev/null || die "SITL stopped before it was ready, see $RUN/sitl.log"
     sleep 1
   done
-  kill -- "-$viewer" 2> /dev/null
-  viewer=""
+  kill $(run_pids "$run" viewer) 2> /dev/null
   echo "coptersonde_sim: SITL is ready; starting MAVProxy (logs in $RUN/sitl.log, $RUN/gazebo.log)"
   # shellcheck disable=SC2086
   (cd "$RUN" && mavproxy.py --master "tcp:127.0.0.1:$mavlink_port" $mavproxy_args)
@@ -345,9 +449,9 @@ fi
 
 # poll rather than wait -n, so that Ctrl-C always reaches the trap at once
 while :; do
-  for i in "${!pgids[@]}"; do
-    kill -0 "${pgids[$i]}" 2> /dev/null && continue
-    wait "${pgids[$i]}"
+  for i in "${!pids[@]}"; do
+    kill -0 "${pids[$i]}" 2> /dev/null && continue
+    wait "${pids[$i]}"
     status=$?
     sleep 0.5
     echo

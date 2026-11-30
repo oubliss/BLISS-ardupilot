@@ -30,6 +30,8 @@ It works on any computer with Gazebo and ArduPilot's SITL tools. Clone ardupilot
 
 First the script puts ardupilot_gazebo on `main-CopterSonde`. RFSonde shares that checkout, so the script asks before switching it. It rebuilds the plugins when their sources changed, but never while a Gazebo is running. SITL builds this checkout's firmware as usual. The terminal shows SITL, the twins' state changes and Gazebo's errors. The full logs are in `~/.cache/coptersonde/run/I0/`.
 
+Ctrl-C, closing the terminal or the Gazebo window, or killing the script stops everything it started, and nothing else, within a few seconds. A second Ctrl-C skips the wait. Every process it starts carries the run's tag (`COPTERSONDE_SIM_RUN` in its environment), and stopping goes by that tag. This matters because once Gazebo is gone, arducopter ignores SIGTERM and keeps TCP 5760 open. The script stops SITL first and sends SIGKILL to whatever is left. If the script itself is killed (`kill -9`, or a terminal that kills its whole process group), a watchdog does this instead (`run/I0/watchdog.log`). The next run of the same instance stops anything a dead run still left. `coptersonde_sim.sh --stop [-I N]` stops a run from another terminal.
+
 | Option | Effect |
 |---|---|
 | `-I N` | instance N: MAVLink TCP 5760+10N, its own Gazebo partition and SITL folder |
@@ -40,6 +42,7 @@ First the script puts ardupilot_gazebo on `main-CopterSonde`. RFSonde shares tha
 | `--no-build` | the plugins and the firmware as built |
 | `--battery-soc S`, `--battery-ah A` | the pack at start ([Skycharge charging pad](#skycharge-charging-pad)) |
 | `--start-hour`, `--cycle-hours`, `--truth-log`, `--speed` | as for `coptersonde_gazebo.sh` below |
+| `--stop` | stop instance N (`-I N`, default 0) from another terminal |
 
 Without `--mavproxy`, connect LAAIRS with **WSL SITL** (TCP 127.0.0.1:5760). SITL waits for that connection before it starts. TCP 5762 is then free for MAVProxy (`mavproxy.py --master tcp:127.0.0.1:5762 --console`) or the flight-test script.
 
